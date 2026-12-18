@@ -9,6 +9,7 @@ import UIKit
 import Speech
 
 
+@MainActor
 public class XYZSpeechManager: NSObject {
 
     public enum XYZSpeechType: Int {
@@ -21,7 +22,7 @@ public class XYZSpeechManager: NSObject {
     public typealias XYZSpeechBlock = (_ speechType: XYZSpeechType, _ finalText: String?) -> Void
      
     
-    public var parentVc: UIViewController!
+    public weak var parentVc: UIViewController!
     public var speechTask: SFSpeechRecognitionTask?
     // 声音处理器
     public var speechRecognizer: SFSpeechRecognizer?
@@ -30,62 +31,52 @@ public class XYZSpeechManager: NSObject {
     
     public  var block: XYZSpeechBlock?
     
-    // 语音识别器
-    lazy var recognitionRequest: SFSpeechAudioBufferRecognitionRequest = {
-        let recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
-        return recognitionRequest
-    }()
-    
- 
-    
-    public lazy var audioEngine: AVAudioEngine = {
-        let audioEngine = AVAudioEngine()
-        audioEngine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: audioEngine.inputNode.outputFormat(forBus: 0)) { (buffer, audioTime) in
-            // 为语音识别请求对象添加一个AudioPCMBuffer，来获取声音数据
-            self.recognitionRequest.append(buffer)
-        }
-        return audioEngine
-    }()
-    
-    
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var tapInstalled = false
+    private var sessionID: UUID?
+    private var authorizationID: UUID?
+    public lazy var audioEngine = AVAudioEngine()
+
+    private nonisolated static func forwardAudio(
+        to request: SFSpeechAudioBufferRecognitionRequest
+    ) -> AVAudioNodeTapBlock {
+        { buffer, _ in request.append(buffer) }
+    }
+
     public func XYZ_startSpeech(speechVc: UIViewController, langugeSimple: String, speechBlock: @escaping XYZSpeechBlock) {
         parentVc = speechVc
         block = speechBlock
-        
-        XYZ_checkmicroPhoneAuthorization { (microStatus) in
-            
-            
-                if microStatus {
-                    self.XYZ_checkRecognizerAuthorization(recongStatus: { (recStatus) in
-                        if recStatus {
-                            //  初始化语音处理器的输入模式 语音处理器准备就绪（会为一些audioEngine启动时所必须的资源开辟内存）
-                            self.audioEngine.prepare()
-                            if (self.speechTask?.state == .running) {   // 如果当前进程状态是进行中
-                                // 停止语音识别
-                               self.XYZ_stopDictating()
-                            } else {   // 进程状态不在进行中
-                                self.speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: langugeSimple))
-                                guard (self.speechRecognizer != nil) else {
-                                    self.showAlert("抱歉，暂不支持当前地区使用语音输入")
-                                    return
-                                }
-                                self.XYZ_setCallBack(type: .start, text: nil)
-                                // 开启语音识别
-                                self.XYZ_startDictating()
-                            }
-                        } else {
-                            self.showAlert("您已取消授权使用语音识别，如果需要使用语音识别功能，可以到设置中重新开启！")
-                            self.XYZ_setCallBack(type: .authDenied, text: nil)
-                        }
-                    })
-                } else {
-                    //麦克风没有授权
-                    self.showAlert("您已取消授权使用麦克风，如果需要使用语音识别功能，可以到设置中重新开启！")
+        if sessionID != nil {
+            XYZ_stopDictating()
+            return
+        }
+        guard authorizationID == nil else { return }
+        let id = UUID()
+        authorizationID = id
+        XYZ_checkmicroPhoneAuthorization { [weak self] microphoneGranted in
+            guard let self, self.authorizationID == id else { return }
+            guard microphoneGranted else {
+                self.authorizationID = nil
+                self.showAlert("您已取消授权使用麦克风，如果需要使用麦克风功能，可以到设置中重新开启！")
+                self.XYZ_setCallBack(type: .authDenied, text: nil)
+                return
+            }
+            self.XYZ_checkRecognizerAuthorization { [weak self] speechGranted in
+                guard let self, self.authorizationID == id else { return }
+                self.authorizationID = nil
+                guard speechGranted else {
+                    self.showAlert("您已取消授权使用语音识别，如果需要使用语音识别功能，可以到设置中重新开启！")
                     self.XYZ_setCallBack(type: .authDenied, text: nil)
+                    return
                 }
-           
-            
-            
+                self.speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: langugeSimple))
+                guard self.speechRecognizer?.isAvailable == true else {
+                    self.showAlert("抱歉，当前语音识别不可用")
+                    return
+                }
+                self.XYZ_startDictating()
+                if self.sessionID != nil { self.XYZ_setCallBack(type: .start, text: nil) }
+            }
         }
     }
 }
@@ -93,68 +84,86 @@ public class XYZSpeechManager: NSObject {
  
 extension XYZSpeechManager: SFSpeechRecognitionTaskDelegate {
     
-    //判断语音识别权限
     public func XYZ_checkRecognizerAuthorization(recongStatus: @escaping (_ resType: Bool) -> Void) {
-        let authorStatus = SFSpeechRecognizer.authorizationStatus()
-        if authorStatus == .authorized {
-            recongStatus(true)
-        } else if authorStatus == .notDetermined {
-            SFSpeechRecognizer.requestAuthorization { (status) in
-                if status == .authorized {
-                    recongStatus(true)
-                } else {
-                    recongStatus(false )
+        let status = SFSpeechRecognizer.authorizationStatus()
+        guard status == .notDetermined else { recongStatus(status == .authorized); return }
+        Task { @MainActor in
+            let granted = await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { @Sendable status in
+                    continuation.resume(returning: status == .authorized)
                 }
             }
-        } else {
-            recongStatus(false)
+            recongStatus(granted)
         }
     }
-    
-    //检测麦克风
-    public func XYZ_checkmicroPhoneAuthorization(authoStatus: @escaping (_ resultStatus: Bool) -> Void) {
-        let microPhoneStatus = AVCaptureDevice.authorizationStatus(for: .audio)
 
-        if microPhoneStatus == .authorized {
-            authoStatus(true)
-        } else if microPhoneStatus == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio, completionHandler: {(res) in
-                if res {
-                    authoStatus(true)
-                } else {
-                    authoStatus(false)
-                }
-            })
-        } else {
-            authoStatus(false)
+    public func XYZ_checkmicroPhoneAuthorization(authoStatus: @escaping (_ resultStatus: Bool) -> Void) {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        guard status == .notDetermined else { authoStatus(status == .authorized); return }
+        Task { @MainActor in
+            authoStatus(await AVCaptureDevice.requestAccess(for: .audio))
         }
     }
-    
-    //开始进行
+
     public func XYZ_startDictating() {
-        do {
-            try audioEngine.start()
-            speechTask = speechRecognizer!.recognitionTask(with: recognitionRequest) { (speechResult, error) in
-                // 识别结果，识别后的操作
-                if speechResult == nil {
-                    return
-                }
-                self.XYZ_setCallBack(type: .finished, text: speechResult!.bestTranscription.formattedString)
+        guard sessionID == nil else { return }
+        guard let recognizer = speechRecognizer, recognizer.isAvailable,
+              SFSpeechRecognizer.authorizationStatus() == .authorized,
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            XYZ_setCallBack(type: .finished, text: nil)
+            return
+        }
+
+        let node = audioEngine.inputNode
+        let format = node.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            XYZ_setCallBack(type: .finished, text: nil)
+            return
+        }
+
+        let id = UUID()
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        sessionID = id
+        recognitionRequest = request
+        speechTask = recognizer.recognitionTask(with: request) { @Sendable [weak self] result, error in
+            let value = result?.bestTranscription.formattedString
+            let hasError = error != nil
+            let ended = hasError || result?.isFinal == true
+            Task { @MainActor [weak self] in
+                guard let self, self.sessionID == id else { return }
+                if ended { self.tearDownRecording(cancelTask: hasError) }
+                if value != nil || ended { self.XYZ_setCallBack(type: .finished, text: value) }
             }
-        } catch  {
-            print(error)
-            self.XYZ_setCallBack(type: .finished, text: nil)
+        }
+        node.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.forwardAudio(to: request))
+        tapInstalled = true
+        audioEngine.prepare()
+        do { try audioEngine.start() }
+        catch {
+            tearDownRecording(cancelTask: true)
+            XYZ_setCallBack(type: .finished, text: nil)
         }
     }
-    
-    // 停止声音处理器，停止语音识别请求进程
+
     public func XYZ_stopDictating() {
+        authorizationID = nil
+        tearDownRecording(cancelTask: true)
         XYZ_setCallBack(type: .stop, text: nil)
-        audioEngine.stop()
-        recognitionRequest.endAudio()
-        speechTask?.cancel()
     }
-    
+
+    private func tearDownRecording(cancelTask: Bool) {
+        sessionID = nil
+        audioEngine.stop()
+        if tapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        recognitionRequest?.endAudio()
+        if cancelTask { speechTask?.cancel() }
+        recognitionRequest = nil
+        speechTask = nil
+    }
+
     public func XYZ_setCallBack(type: XYZSpeechType, text: String?) {
         if block != nil {
             block!(type, text)
@@ -171,7 +180,7 @@ extension XYZSpeechManager: SFSpeechRecognitionTaskDelegate {
             })
             alertVC.addAction(secondAction)
             alertVC.addAction(firstAction)
-            self.parentVc.present(alertVC, animated: true, completion: nil)
+            self.parentVc?.present(alertVC, animated: true, completion: nil)
         }
     }
     
